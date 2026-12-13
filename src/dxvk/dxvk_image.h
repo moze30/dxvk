@@ -1,5 +1,6 @@
 #pragma once
 
+#include <memory>
 #include "dxvk_descriptor.h"
 #include "dxvk_format.h"
 #include "dxvk_memory.h"
@@ -330,6 +331,11 @@ namespace dxvk {
      * \returns The shared handle with the type given by DxvkSharedHandleInfo::type
      */
     HANDLE sharedHandle() const;
+
+    // GPU submissions can outlive the D3D11 texture that queued them.
+    void keepBackingAlive(std::shared_ptr<void> owner) {
+      m_backing = std::move(owner);
+    }
     
   private:
     
@@ -340,6 +346,7 @@ namespace dxvk {
     DxvkPhysicalImage     m_image;
 
     bool m_shared = false;
+    std::shared_ptr<void> m_backing;
 
     small_vector<VkFormat, 4> m_viewFormats;
     

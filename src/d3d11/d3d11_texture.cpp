@@ -1,3 +1,5 @@
+#include <atomic>
+#include <unordered_map>
 #include "d3d11_device.h"
 #include "d3d11_gdi.h"
 #include "d3d11_texture.h"
@@ -7,6 +9,119 @@
 
 namespace dxvk {
   
+#ifdef _WIN32
+  // A legacy handle is an opaque, non-closeable token. An NT handle is an
+  // independently closeable duplicate of a real kernel object. Neither ever
+  // contains a Unix fd or an address. Only live textures are discoverable.
+  static std::mutex localLock;
+  static std::unordered_map<HANDLE, std::weak_ptr<LocalVideoTexture>> localImages;
+  static std::atomic<uint32_t> nextToken { 0 };
+
+  LocalVideoTexture::~LocalVideoTexture() {
+    if (!handle) return;
+    {
+      std::lock_guard<std::mutex> guard(localLock);
+      localImages.erase(handle);
+    }
+    if (nt) CloseHandle(handle);
+  }
+
+  HRESULT LocalVideoTexture::exportHandle(HANDLE* result) const {
+    if (!nt) {
+      *result = handle;
+      return S_OK;
+    }
+    HANDLE process = GetCurrentProcess();
+    if (!DuplicateHandle(process, handle, process, result, 0, FALSE, DUPLICATE_SAME_ACCESS))
+      return HRESULT_FROM_WIN32(GetLastError());
+    return S_OK;
+  }
+
+  std::shared_ptr<LocalVideoTexture> LocalVideoTexture::lookup(HANDLE value) {
+    if (!value || value == INVALID_HANDLE_VALUE) return {};
+    std::lock_guard<std::mutex> guard(localLock);
+    auto it = localImages.find(value);
+    if (it != localImages.end()) return it->second.lock();
+    using Compare = BOOL (WINAPI *)(HANDLE, HANDLE);
+    static auto compare = reinterpret_cast<Compare>(GetProcAddress(
+      GetModuleHandleW(L"kernelbase.dll"), "CompareObjectHandles"));
+    if (compare) {
+      for (auto& pair : localImages) {
+        if (!(uintptr_t(pair.first) & 3) && compare(pair.first, value))
+          return pair.second.lock();
+      }
+    }
+    return {};
+  }
+
+  extern "C" HRESULT WINAPI DXVKOpenLocalTexture12(ID3D12Device* device,
+      HANDLE handle, ID3D12Resource** result) {
+    auto entry = LocalVideoTexture::lookup(handle);
+    if (!entry) return S_FALSE;
+    if (!result || entry->device.ptr() != device) {
+      Logger::warn("D3D11On12 Interop: OpenSharedHandle device mismatch");
+      return E_INVALIDARG;
+    }
+    *result = entry->resource.ref();
+    Logger::info("D3D11On12 Interop: OpenSharedHandle D3D12 OK");
+    return S_OK;
+  }
+
+  static std::shared_ptr<LocalVideoTexture> createLocalVideo(
+      Com<ID3D12Device> device, const D3D11_COMMON_TEXTURE_DESC& desc) {
+    auto entry = std::make_shared<LocalVideoTexture>();
+    entry->device = device;
+    entry->desc = desc;
+    entry->nt = (desc.MiscFlags & D3D11_RESOURCE_MISC_SHARED_NTHANDLE) != 0;
+    D3D12_RESOURCE_DESC d = {};
+    d.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+    d.Width = desc.Width;
+    d.Height = desc.Height;
+    d.DepthOrArraySize = UINT16(desc.ArraySize);
+    d.MipLevels = UINT16(desc.MipLevels);
+    d.Format = desc.Format;
+    d.SampleDesc = desc.SampleDesc;
+    d.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
+    // Simultaneous access keeps the interoperable idle layout GENERAL.
+    d.Flags = D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS;
+    if (desc.BindFlags & D3D11_BIND_RENDER_TARGET)
+      d.Flags |= D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+    if (desc.BindFlags & D3D11_BIND_UNORDERED_ACCESS)
+      d.Flags |= D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+    D3D12_HEAP_PROPERTIES heap = {};
+    heap.Type = D3D12_HEAP_TYPE_DEFAULT;
+    heap.CreationNodeMask = heap.VisibleNodeMask = 1;
+    HRESULT hr = device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE,
+      &d, D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&entry->resource));
+    if (FAILED(hr))
+      throw DxvkError(str::format("D3D11On12 Interop: CreateCommittedResource failed hr=", std::hex, hr));
+    Com<ID3D12DXVKInteropDevice> interop;
+    if (FAILED(device->QueryInterface(IID_PPV_ARGS(&interop))))
+      throw DxvkError("D3D11On12 Interop: missing 11on12 interop");
+    UINT64 offset = 0;
+    VkImageLayout layout = VK_IMAGE_LAYOUT_UNDEFINED;
+    interop->GetVulkanImageLayout(entry->resource.ptr(), D3D12_RESOURCE_STATE_COMMON, &layout);
+    if (layout != VK_IMAGE_LAYOUT_GENERAL ||
+        FAILED(interop->GetVulkanResourceInfo(entry->resource.ptr(), &entry->image, &offset)) ||
+        !entry->image || offset)
+      throw DxvkError("D3D11On12 Interop: incompatible backing image or layout");
+    if (entry->nt) {
+      entry->handle = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+      if (!entry->handle) throw DxvkError("D3D11On12 Interop: event allocation failed");
+    } else {
+      entry->handle = reinterpret_cast<HANDLE>(uintptr_t(0xc0000001u | ((++nextToken & 0xfffffff) << 2)));
+    }
+    {
+      std::lock_guard<std::mutex> guard(localLock);
+      if (!localImages.emplace(entry->handle, entry).second) {
+        entry->handle = nullptr;
+        throw DxvkError("D3D11On12 Interop: duplicate local handle");
+      }
+    }
+    return entry;
+  }
+#endif
+
   D3D11CommonTexture::D3D11CommonTexture(
           ID3D11Resource*             pInterface,
           D3D11Device*                pDevice,
@@ -58,8 +173,26 @@ namespace dxvk {
           "\n  MiscFlags:  ", m_desc.MiscFlags,
           "\n  FeatureLevel:  ", pDevice->GetFeatureLevel()));
 
-      if (m_desc.MiscFlags & D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX)
+#ifdef _WIN32
+      Com<ID3D12Device> localDevice;
+      UINT size = sizeof(ID3D12Device*);
+      if (Dimension == D3D11_RESOURCE_DIMENSION_TEXTURE2D && !p11on12Info && !vkImage &&
+          m_desc.Usage == D3D11_USAGE_DEFAULT && !m_desc.CPUAccessFlags &&
+          !(m_desc.BindFlags & D3D11_BIND_DEPTH_STENCIL) && m_desc.SampleDesc.Count == 1 &&
+          SUCCEEDED(m_device->GetPrivateData(localDeviceKey, &size, &localDevice)) && localDevice.ptr()) {
+        Logger::info(str::format("D3D11On12 Interop: texture ", m_desc.Width, "x", m_desc.Height,
+          " format=", uint32_t(m_desc.Format), " bind=0x", std::hex, m_desc.BindFlags,
+          " misc=0x", m_desc.MiscFlags));
+        m_localVideo = hSharedHandle == INVALID_HANDLE_VALUE
+          ? createLocalVideo(localDevice, m_desc) : LocalVideoTexture::lookup(hSharedHandle);
+        if (!m_localVideo || m_localVideo->device.ptr() != localDevice.ptr())
+          throw DxvkError("D3D11On12 Interop: cannot import texture on a different device");
+        vkImage = VkImage(m_localVideo->image);
+      } else
+#endif
+      if (m_desc.MiscFlags & D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX) {
         Logger::warn("D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX: not supported.");
+      }
 
       imageInfo.shared = true;
       imageInfo.sharing.mode = hSharedHandle == INVALID_HANDLE_VALUE ? DxvkSharedHandleMode::Export : DxvkSharedHandleMode::Import;
@@ -250,6 +383,12 @@ namespace dxvk {
     else
       m_image = m_device->GetDXVKDevice()->importImage(imageInfo, vkImage, memoryProperties);
 
+#ifdef _WIN32
+    if (m_localVideo) {
+      m_image->keepBackingAlive(m_localVideo);
+      return;
+    }
+#endif
     if (imageInfo.sharing.mode == DxvkSharedHandleMode::Export)
       ExportImageInfo();
   }

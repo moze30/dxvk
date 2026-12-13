@@ -7,9 +7,41 @@
 #include "d3d11_device.h"
 #include "d3d11_enums.h"
 #include "d3d11_interop.h"
+#include "d3d11_texture.h"
 
 namespace dxvk {
   Logger Logger::s_instance("d3d11.log");
+
+#ifdef _WIN32
+  static HRESULT createLocalVideoDevice(IDXGIAdapter* adapter, UINT flags,
+      const D3D_FEATURE_LEVEL* levels, UINT count, ID3D11Device** output) {
+    // vkd3d-proton returns the existing logical device for this adapter LUID.
+    HMODULE d3d12 = GetModuleHandleW(L"d3d12.dll");
+    if (!d3d12)
+      return DXGI_ERROR_UNSUPPORTED;
+    auto create = reinterpret_cast<decltype(&D3D12CreateDevice)>(GetProcAddress(d3d12, "D3D12CreateDevice"));
+    if (!create)
+      return DXGI_ERROR_UNSUPPORTED;
+    Com<ID3D12Device> device;
+    HRESULT hr = create(adapter, D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&device));
+    if (FAILED(hr)) return hr;
+    Com<ID3D12CommandQueue> queue;
+    D3D12_COMMAND_QUEUE_DESC q = {};
+    q.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
+    hr = device->CreateCommandQueue(&q, IID_PPV_ARGS(&queue));
+    if (FAILED(hr)) return hr;
+    IUnknown* queues[] = {queue.ptr()};
+    Com<ID3D11Device> video;
+    hr = D3D11On12CreateDevice(device.ptr(), flags, levels, count, queues, 1, 0,
+      &video, nullptr, nullptr);
+    if (FAILED(hr)) return hr;
+    hr = video->SetPrivateDataInterface(localDeviceKey, device.ptr());
+    if (FAILED(hr)) return hr;
+    *output = video.ref();
+    Logger::info("D3D11On12 Interop: D3D11 video using the vkd3d device (local bridge v1)");
+    return S_OK;
+  }
+#endif
 }
   
 extern "C" {
@@ -172,11 +204,20 @@ extern "C" {
         return E_INVALIDARG;
     }
     
-    // Create the actual device
-    hr = D3D11InternalCreateDevice(
-      dxgiFactory.ptr(), dxgiAdapter.ptr(),
-      Flags, pFeatureLevels, FeatureLevels,
-      &device);
+#ifdef _WIN32
+    if (!ppSwapChain && !pSwapChainDesc) {
+      hr = createLocalVideoDevice(dxgiAdapter.ptr(), Flags, pFeatureLevels, FeatureLevels, &device);
+      if (FAILED(hr))
+        Logger::warn(str::format("D3D11On12 Interop: 11on12 unavailable, fallback hr=", std::hex, hr));
+    }
+#endif
+    // Use normal device creation for swap chains or when 11on12 is unavailable.
+    if (!device.ptr()) {
+      hr = D3D11InternalCreateDevice(
+        dxgiFactory.ptr(), dxgiAdapter.ptr(),
+        Flags, pFeatureLevels, FeatureLevels,
+        &device);
+    }
     
     if (FAILED(hr))
       return hr;

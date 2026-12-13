@@ -1,5 +1,8 @@
 #pragma once
 
+#include <condition_variable>
+#include <memory>
+#include <mutex>
 #include "../dxvk/dxvk_cs.h"
 #include "../dxvk/dxvk_device.h"
 
@@ -49,6 +52,29 @@ namespace dxvk {
     UINT             MiscFlags;
     D3D11_TEXTURE_LAYOUT TextureLayout;
   };
+
+#ifdef _WIN32
+  // Only devices created by our in-process 11on12 path have this private interface.
+  inline constexpr GUID localDeviceKey = { 0x291d82b6, 0xd724, 0x491d,
+    { 0xbc, 0xd5, 0x7b, 0xa0, 0x5e, 0x95, 0xe9, 0x03 } };
+
+  struct LocalVideoTexture {
+    D3D11_COMMON_TEXTURE_DESC desc;
+    Com<ID3D12Device> device;
+    Com<ID3D12Resource> resource;
+    UINT64 image = 0;
+    HANDLE handle = nullptr;
+    bool nt = false;
+    std::mutex lock;
+    std::condition_variable ready;
+    void* owner = nullptr;
+    UINT64 key = 0;
+
+    ~LocalVideoTexture();
+    HRESULT exportHandle(HANDLE* result) const;
+    static std::shared_ptr<LocalVideoTexture> lookup(HANDLE handle);
+  };
+#endif
 
 
   /**
@@ -441,6 +467,10 @@ namespace dxvk {
      * \brief Retrieves D3D11on12 resource info
      * \returns 11on12 resource info
      */
+#ifdef _WIN32
+    const std::shared_ptr<LocalVideoTexture>& localVideo() const { return m_localVideo; }
+#endif
+
     D3D11_ON_12_RESOURCE_INFO Get11on12Info() const {
       return m_11on12;
     }
@@ -489,6 +519,9 @@ namespace dxvk {
     D3D11_RESOURCE_DIMENSION      m_dimension;
     D3D11_COMMON_TEXTURE_DESC     m_desc;
     D3D11_ON_12_RESOURCE_INFO     m_11on12;
+#ifdef _WIN32
+    std::shared_ptr<LocalVideoTexture> m_localVideo;
+#endif
     D3D11_COMMON_TEXTURE_MAP_MODE m_mapMode;
     DXGI_USAGE                    m_dxgiUsage;
     VkFormat                      m_packedFormat;

@@ -1,3 +1,4 @@
+#include <chrono>
 #include "d3d11_buffer.h"
 #include "d3d11_texture.h"
 #include "d3d11_resource.h"
@@ -84,6 +85,19 @@ namespace dxvk {
   HRESULT STDMETHODCALLTYPE D3D11DXGIKeyedMutex::AcquireSync(
           UINT64                  Key,
           DWORD                   dwMilliseconds) {
+#ifdef _WIN32
+    auto local = GetCommonTexture(m_resource)->localVideo();
+    if (local) {
+      std::unique_lock<std::mutex> guard(local->lock);
+      auto available = [&] { return !local->owner && local->key == Key; };
+      if (dwMilliseconds == INFINITE)
+        local->ready.wait(guard, available);
+      else if (!local->ready.wait_for(guard, std::chrono::milliseconds(dwMilliseconds), available))
+        return WAIT_TIMEOUT;
+      local->owner = this;
+      return S_OK;
+    }
+#endif
     if (!m_supported) {
       if (!m_warned) {
         m_warned = true;
@@ -105,6 +119,24 @@ namespace dxvk {
 
   HRESULT STDMETHODCALLTYPE D3D11DXGIKeyedMutex::ReleaseSync(
           UINT64                  Key) {
+#ifdef _WIN32
+    auto local = GetCommonTexture(m_resource)->localVideo();
+    if (local) {
+      std::unique_lock<std::mutex> guard(local->lock);
+      if (local->owner != this) return DXGI_ERROR_INVALID_CALL;
+      auto context = m_device->GetContext();
+      {
+        D3D10DeviceLock lock = context->LockContext();
+        context->WaitForResource(GetCommonTexture(m_resource)->GetImage(),
+          DxvkCsThread::SynchronizeAll, D3D11_MAP_READ_WRITE, 0);
+      }
+      local->key = Key;
+      local->owner = nullptr;
+      guard.unlock();
+      local->ready.notify_all();
+      return S_OK;
+    }
+#endif
     if (!m_supported)
       return S_OK;
 
@@ -217,6 +249,12 @@ namespace dxvk {
       return S_OK;
     }
 
+#ifdef _WIN32
+    if (auto local = texture->localVideo()) {
+      Logger::info("D3D11On12 Interop: GetSharedHandle (legacy)");
+      return local->exportHandle(pSharedHandle);
+    }
+#endif
     HANDLE kmtHandle = texture->GetImage()->sharedHandle();
 
     if (kmtHandle == INVALID_HANDLE_VALUE)
@@ -281,6 +319,12 @@ namespace dxvk {
     if (lpName)
       Logger::warn("Naming shared resources not supported");
 
+#ifdef _WIN32
+    if (auto local = texture->localVideo()) {
+      Logger::info("D3D11On12 Interop: CreateSharedHandle (NT)");
+      return local->exportHandle(pHandle);
+    }
+#endif
     HANDLE handle = texture->GetImage()->sharedHandle();
 
     if (handle == INVALID_HANDLE_VALUE)

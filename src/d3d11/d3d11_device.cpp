@@ -2278,6 +2278,17 @@ namespace dxvk {
       return S_FALSE;
 
 #ifdef _WIN32
+    if (auto local = LocalVideoTexture::lookup(hResource)) {
+      if (IsKmtHandle == local->nt || !Is11on12Device()) return E_INVALIDARG;
+      try {
+        Com<D3D11Texture2D> texture = new D3D11Texture2D(this, &local->desc, nullptr, hResource);
+        Logger::info("D3D11On12 Interop: OpenSharedResource D3D11");
+        return texture->QueryInterface(ReturnedInterface, ppResource);
+      } catch (const DxvkError& e) {
+        Logger::err(e.message());
+        return E_INVALIDARG;
+      }
+    }
     HANDLE ntHandle = IsKmtHandle ? openKmtHandle(hResource) : hResource;
 
     if (ntHandle == INVALID_HANDLE_VALUE) {
